@@ -1,0 +1,126 @@
+
+CUSTOMER SUPPORT KNOWLEDGE BASE
+Version: 1.0
+Type: Demo Policies for AI Customer Support Project
+
+========================================
+1. ORDER STATUS
+========================================
+
+Customers can ask about their order status using their order ID.
+
+The system can retrieve:
+- Purchase date
+- Approval date
+- Shipping date
+- Delivery date
+- Estimated delivery date
+- Current order status
+
+Possible order statuses in the dataset include:
+- Created
+- Approved
+- Invoiced
+- Processing
+- Shipped
+- Delivered
+- Canceled
+- Unavailable
+
+The order status shown by the system comes from the available dataset.
+It may not represent real-time information.
+
+========================================
+2. SHIPPING AND DELIVERY
+========================================
+
+Customers can request available shipping and delivery information.
+
+The system may provide:
+- Shipping date
+- Estimated delivery date
+- Actual delivery date
+
+If shipping or delivery dates are unavailable, the system must clearly say so.
+
+Estimated delivery dates are estimates and are not guaranteed.
+
+The system does not provide live GPS tracking.
+
+========================================
+3. ORDER CANCELLATION
+========================================
+
+This is a demonstration policy, not an official Olist policy.
+
+Customers who want to cancel an order must provide a valid order ID.
+
+Before recording a cancellation request:
+1. Verify that the order belongs to the authenticated customer.
+2. Check the available order information.
+3. Explain that the request requires customer confirmation.
+4. Ask the customer to explicitly confirm.
+5. Record the request only after confirmation.
+
+The AI agent must never record a cancellation request before confirmation.
+
+Recording a cancellation request does not automatically change the original order status.
+
+========================================
+4. REFUND POLICY
+========================================
+
+This is a demonstration policy, not an official Olist policy.
+
+Customers who want to request a refund must provide a valid order ID.
+
+Before recording a refund request:
+1. Verify customer ownership of the order.
+2. Retrieve the available order information.
+3. Explain that the request requires customer confirmation.
+4. Ask the customer to explicitly confirm.
+5. Record the request only after confirmation.
+
+Recording a refund request does not mean that money has been transferred.
+
+The AI agent must never promise a refund approval or payment date.
+
+========================================
+5. RETURNS
+========================================
+
+This demonstration system does not currently process physical product returns.
+
+If a customer asks about returning a product:
+- Explain that return processing is not currently supported.
+- Do not claim that a return has been approved.
+- Do not invent return deadlines or shipping instructions.
+
+========================================
+6. CUSTOMER DATA AND PRIVACY
+========================================
+
+Customers can only access orders associated with their authenticated account.
+
+The agent must:
+- Never reveal another customer's orders.
+- Never expose passwords or API keys.
+- Never reveal internal database credentials.
+- Never invent customer or order information.
+- Ask for clarification when the request is ambiguous.
+
+========================================
+7. GENERAL SUPPORT
+========================================
+
+The AI assistant can help customers with:
+- Checking order status
+- Viewing available order information
+- Checking shipping milestones
+- Recording cancellation requests after confirmation
+- Recording refund requests after confirmation
+
+If a request is outside the supported capabilities:
+- Explain the limitation honestly.
+- Do not pretend that an unsupported action was completed.
+- Ask the customer how else you can help.

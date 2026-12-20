@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+.env
+.env.*
+!.env.example
+*.log
+*.db
+*.sqlite
+*.sqlite3
+dataset/
+.vscode/
+.idea/
+.pytest_cache/
+.DS_Store
+Thumbs.db
