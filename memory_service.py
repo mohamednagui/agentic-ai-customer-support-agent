@@ -1,6 +1,8 @@
 
 import json
 import sqlite3
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -10,13 +12,23 @@ from datetime import datetime, timezone
 # ==========================================
 
 DB_PATH = Path(__file__).resolve().parent / "agent_memory.db"
+_INITIALIZATION_LOCK = threading.RLock()
+_INITIALIZED_DATABASE_PATHS = set()
 
 
+@contextmanager
 def get_connection():
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
-    return connection
+    try:
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def get_current_time():
@@ -27,13 +39,46 @@ def copy_default_memory(default_memory):
     return json.loads(json.dumps(default_memory, default=str))
 
 
+def _decode_json_object(payload, default=None):
+    if not isinstance(payload, str) or not payload:
+        return default
+
+    try:
+        value = json.loads(payload)
+    except (json.JSONDecodeError, TypeError):
+        return default
+
+    return value if isinstance(value, dict) else default
+
+
 # ==========================================
 # Initialize Database + Migration
 # ==========================================
 
+def _database_path_key():
+    return str(Path(DB_PATH).resolve())
+
+
 def initialize_memory_database():
+    """Create schema and run compatibility migrations explicitly."""
+    with _INITIALIZATION_LOCK:
+        _initialize_memory_database()
+        _INITIALIZED_DATABASE_PATHS.add(_database_path_key())
+
+
+def ensure_memory_database_initialized():
+    """Initialize a database once per process, safely across app sessions."""
+    with _INITIALIZATION_LOCK:
+        if _database_path_key() in _INITIALIZED_DATABASE_PATHS:
+            return
+        initialize_memory_database()
+
+
+def _initialize_memory_database():
 
     with get_connection() as connection:
+        # Serialize schema creation and legacy migration across processes.
+        connection.execute("BEGIN IMMEDIATE")
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS customer_memory (
@@ -226,13 +271,56 @@ def initialize_memory_database():
 # Conversation Memory
 # ==========================================
 
+def _upsert_conversation_state(
+    connection,
+    customer_unique_id,
+    conversation_id,
+    memory_json,
+    pending_action_json,
+    updated_at,
+):
+    conversation = connection.execute("""
+        SELECT id
+        FROM conversations
+        WHERE id = ?
+          AND customer_unique_id = ?
+    """, (
+        conversation_id,
+        customer_unique_id,
+    )).fetchone()
+
+    if conversation is None:
+        raise ValueError("Conversation not found for this customer.")
+
+    connection.execute("""
+        INSERT INTO conversation_memory (
+            conversation_id,
+            customer_unique_id,
+            memory_json,
+            pending_action_json,
+            updated_at
+        )
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(conversation_id)
+        DO UPDATE SET
+            memory_json = excluded.memory_json,
+            pending_action_json = excluded.pending_action_json,
+            updated_at = excluded.updated_at
+    """, (
+        conversation_id,
+        customer_unique_id,
+        memory_json,
+        pending_action_json,
+        updated_at,
+    ))
+
 def load_conversation_state(
     customer_unique_id,
     conversation_id,
     default_memory
 ):
 
-    initialize_memory_database()
+    ensure_memory_database_initialized()
 
     with get_connection() as connection:
 
@@ -249,19 +337,13 @@ def load_conversation_state(
     if row is None:
         return copy_default_memory(default_memory), None
 
-    try:
-        memory = json.loads(row["memory_json"])
-    except (json.JSONDecodeError, TypeError):
-        memory = copy_default_memory(default_memory)
-
-    try:
-        pending_action = (
-            json.loads(row["pending_action_json"])
-            if row["pending_action_json"]
-            else None
-        )
-    except (json.JSONDecodeError, TypeError):
-        pending_action = None
+    memory = _decode_json_object(
+        row["memory_json"],
+        copy_default_memory(default_memory),
+    )
+    pending_action = _decode_json_object(
+        row["pending_action_json"],
+    )
 
     return memory, pending_action
 
@@ -273,7 +355,12 @@ def save_conversation_state(
     pending_action=None
 ):
 
-    initialize_memory_database()
+    if not isinstance(memory, dict):
+        raise TypeError("Conversation memory must be a dictionary.")
+    if pending_action is not None and not isinstance(pending_action, dict):
+        raise TypeError("Pending action must be a dictionary or None.")
+
+    ensure_memory_database_initialized()
 
     memory_json = json.dumps(memory, default=str)
 
@@ -286,42 +373,14 @@ def save_conversation_state(
     now = get_current_time()
 
     with get_connection() as connection:
-
-        conversation = connection.execute("""
-            SELECT id
-            FROM conversations
-            WHERE id = ?
-              AND customer_unique_id = ?
-        """, (
-            conversation_id,
-            customer_unique_id
-        )).fetchone()
-
-        if conversation is None:
-            raise ValueError("Conversation not found for this customer.")
-
-        connection.execute("""
-            INSERT INTO conversation_memory (
-                conversation_id,
-                customer_unique_id,
-                memory_json,
-                pending_action_json,
-                updated_at
-            )
-            VALUES (?, ?, ?, ?, ?)
-
-            ON CONFLICT(conversation_id)
-            DO UPDATE SET
-                memory_json = excluded.memory_json,
-                pending_action_json = excluded.pending_action_json,
-                updated_at = excluded.updated_at
-        """, (
-            conversation_id,
+        _upsert_conversation_state(
+            connection,
             customer_unique_id,
+            conversation_id,
             memory_json,
             pending_action_json,
-            now
-        ))
+            now,
+        )
 
 
 # ==========================================
@@ -330,7 +389,7 @@ def save_conversation_state(
 
 def load_customer_memory(customer_unique_id, default_memory):
 
-    initialize_memory_database()
+    ensure_memory_database_initialized()
 
     with get_connection() as connection:
 
@@ -343,19 +402,13 @@ def load_customer_memory(customer_unique_id, default_memory):
     if row is None:
         return copy_default_memory(default_memory), None
 
-    try:
-        memory = json.loads(row["memory_json"])
-    except (json.JSONDecodeError, TypeError):
-        memory = copy_default_memory(default_memory)
-
-    try:
-        pending_action = (
-            json.loads(row["pending_action_json"])
-            if row["pending_action_json"]
-            else None
-        )
-    except (json.JSONDecodeError, TypeError):
-        pending_action = None
+    memory = _decode_json_object(
+        row["memory_json"],
+        copy_default_memory(default_memory),
+    )
+    pending_action = _decode_json_object(
+        row["pending_action_json"],
+    )
 
     return memory, pending_action
 
@@ -366,7 +419,12 @@ def save_customer_memory(
     pending_action=None
 ):
 
-    initialize_memory_database()
+    if not isinstance(memory, dict):
+        raise TypeError("Customer memory must be a dictionary.")
+    if pending_action is not None and not isinstance(pending_action, dict):
+        raise TypeError("Pending action must be a dictionary or None.")
+
+    ensure_memory_database_initialized()
 
     memory_json = json.dumps(memory, default=str)
 
@@ -409,7 +467,7 @@ def create_chat_conversation(
     title="New Chat"
 ):
 
-    initialize_memory_database()
+    ensure_memory_database_initialized()
 
     now = get_current_time()
 
@@ -439,7 +497,7 @@ def create_chat_conversation(
 
 def list_chat_conversations(customer_unique_id):
 
-    initialize_memory_database()
+    ensure_memory_database_initialized()
 
     with get_connection() as connection:
 
@@ -471,7 +529,7 @@ def update_chat_conversation_title(
     title
 ):
 
-    initialize_memory_database()
+    ensure_memory_database_initialized()
 
     with get_connection() as connection:
 
@@ -497,7 +555,7 @@ def save_chat_message(
     conversation_id=None
 ):
 
-    initialize_memory_database()
+    ensure_memory_database_initialized()
 
     role = message.get("role")
     content = str(message.get("content", ""))
@@ -622,6 +680,93 @@ def save_chat_message(
     return conversation_id
 
 
+def save_assistant_message_and_state(
+    customer_unique_id,
+    conversation_id,
+    message,
+    memory,
+    pending_action=None,
+):
+    """Persist one assistant response and its resulting state atomically."""
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        raise ValueError("Only assistant messages can be saved with state.")
+    if not isinstance(memory, dict):
+        raise TypeError("Conversation memory must be a dictionary.")
+    if pending_action is not None and not isinstance(pending_action, dict):
+        raise TypeError("Pending action must be a dictionary or None.")
+
+    ensure_memory_database_initialized()
+
+    content = str(message.get("content", ""))
+    details = {
+        key: value
+        for key, value in message.items()
+        if key not in ("role", "content")
+    }
+    details_json = json.dumps(details, default=str)
+    memory_json = json.dumps(memory, default=str)
+    pending_action_json = (
+        json.dumps(pending_action, default=str)
+        if pending_action is not None
+        else None
+    )
+    now = get_current_time()
+
+    with get_connection() as connection:
+        conversation = connection.execute("""
+            SELECT id
+            FROM conversations
+            WHERE id = ?
+              AND customer_unique_id = ?
+        """, (
+            conversation_id,
+            customer_unique_id,
+        )).fetchone()
+
+        if conversation is None:
+            raise ValueError("Conversation not found for this customer.")
+
+        connection.execute("""
+            INSERT INTO chat_messages (
+                customer_unique_id,
+                conversation_id,
+                role,
+                content,
+                details_json,
+                created_at
+            )
+            VALUES (?, ?, 'assistant', ?, ?, ?)
+        """, (
+            customer_unique_id,
+            conversation_id,
+            content,
+            details_json,
+            now,
+        ))
+
+        connection.execute("""
+            UPDATE conversations
+            SET updated_at = ?
+            WHERE id = ?
+              AND customer_unique_id = ?
+        """, (
+            now,
+            conversation_id,
+            customer_unique_id,
+        ))
+
+        _upsert_conversation_state(
+            connection,
+            customer_unique_id,
+            conversation_id,
+            memory_json,
+            pending_action_json,
+            now,
+        )
+
+    return conversation_id
+
+
 # ==========================================
 # Load Messages From One Conversation
 # ==========================================
@@ -632,7 +777,7 @@ def load_chat_history(
     conversation_id=None
 ):
 
-    initialize_memory_database()
+    ensure_memory_database_initialized()
 
     with get_connection() as connection:
 
@@ -668,6 +813,11 @@ def load_chat_history(
 
     for row in reversed(rows):
 
+        if row["role"] not in ("user", "assistant"):
+            continue
+        if not isinstance(row["content"], str):
+            continue
+
         message = {
             "role": row["role"],
             "content": row["content"]
@@ -677,7 +827,12 @@ def load_chat_history(
 
             try:
                 details = json.loads(row["details_json"])
-                message.update(details)
+                if isinstance(details, dict):
+                    message.update({
+                        key: value
+                        for key, value in details.items()
+                        if key not in ("role", "content")
+                    })
             except (json.JSONDecodeError, TypeError):
                 pass
 
@@ -695,7 +850,7 @@ def delete_chat_conversation(
     conversation_id
 ):
 
-    initialize_memory_database()
+    ensure_memory_database_initialized()
 
     with get_connection() as connection:
 
@@ -748,7 +903,7 @@ def delete_chat_conversation(
 
 def clear_chat_history(customer_unique_id):
 
-    initialize_memory_database()
+    ensure_memory_database_initialized()
 
     with get_connection() as connection:
 

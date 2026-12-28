@@ -10,6 +10,8 @@ from data_service import (
     request_refund
 )
 
+from tool_result import normalize_tool_result
+
 from guardrails import (
     validate_tool_execution,
     extract_order_id
@@ -34,6 +36,47 @@ ACTION_TOOLS = {
 
 def get_current_time():
     return datetime.now(timezone.utc).isoformat()
+
+
+def is_valid_execution_state(task_state):
+    """Check persisted task-state structure before workflow code consumes it."""
+    allowed_task_statuses = {
+        "pending",
+        "running",
+        "waiting_confirmation",
+        "completed",
+        "failed",
+    }
+    allowed_step_statuses = allowed_task_statuses | {"skipped"}
+    allowed_tools = READ_ONLY_TOOLS | ACTION_TOOLS | {"none", None}
+
+    if not isinstance(task_state, dict):
+        return False
+    if task_state.get("status") not in allowed_task_statuses:
+        return False
+
+    steps = task_state.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return False
+
+    for expected_number, step in enumerate(steps, start=1):
+        if not isinstance(step, dict):
+            return False
+        if step.get("step_number") != expected_number:
+            return False
+        if step.get("status") not in allowed_step_statuses:
+            return False
+        if step.get("tool_name") not in allowed_tools:
+            return False
+        if not isinstance(step.get("requires_confirmation"), bool):
+            return False
+        if (
+            step.get("tool_name") in ACTION_TOOLS
+            and not step["requires_confirmation"]
+        ):
+            return False
+
+    return True
 
 
 # ==========================================
@@ -172,6 +215,144 @@ def get_next_step(task_state):
 
 
 # ==========================================
+def find_plan_step(task_state, tool_name, allowed_statuses=None):
+    if not task_state:
+        return None
+
+    if allowed_statuses is None:
+        allowed_statuses = ["pending", "waiting_confirmation"]
+
+    for step in task_state.get("steps", []):
+        if (
+            step.get("tool_name") == tool_name
+            and step.get("status") in allowed_statuses
+        ):
+            return step.get("step_number")
+
+    return None
+
+
+def record_plan_tool_result(task_state, tool_name, result=None, error=None):
+    if not task_state:
+        return task_state
+
+    step_number = find_plan_step(
+        task_state,
+        tool_name,
+        ["pending", "waiting_confirmation", "running"],
+    )
+    if step_number is None:
+        return task_state
+
+    if (
+        error is None
+        and isinstance(result, dict)
+        and result.get("success") is False
+    ):
+        error = (
+            result.get("error")
+            or result.get("message")
+            or "Tool execution failed."
+        )
+
+    try:
+        step = next(
+            item for item in task_state["steps"]
+            if item["step_number"] == step_number
+        )
+        if step["status"] != "running":
+            task_state = update_step_status(
+                task_state,
+                step_number,
+                "running",
+            )
+
+        if error is not None:
+            return update_step_status(
+                task_state,
+                step_number,
+                "failed",
+                result=result,
+                error=str(error),
+            )
+
+        return update_step_status(
+            task_state,
+            step_number,
+            "completed",
+            result=result,
+        )
+    except Exception:
+        logger.exception("Could not update plan step.")
+        return task_state
+
+
+def apply_react_observations(task_state, observations):
+    if not task_state or not isinstance(observations, list):
+        return task_state
+
+    for observation in observations:
+        if not isinstance(observation, dict):
+            continue
+
+        task_state = record_plan_tool_result(
+            task_state,
+            observation.get("tool_name"),
+            result=observation.get("result"),
+            error=(
+                None
+                if observation.get("success")
+                else observation.get("error") or "Tool execution failed."
+            ),
+        )
+
+    return task_state
+
+
+def finalize_plan_from_react(task_state, react_result):
+    if (
+        not task_state
+        or not isinstance(react_result, dict)
+        or react_result.get("status") != "completed"
+        or react_result.get("final_action") != "respond"
+        or task_state.get("status") in {"failed", "waiting_confirmation"}
+    ):
+        return task_state
+
+    pending_steps = [
+        step["step_number"]
+        for step in task_state.get("steps", [])
+        if step.get("status") == "pending"
+    ]
+
+    for step_number in pending_steps:
+        task_state = update_step_status(
+            task_state,
+            step_number,
+            "skipped",
+        )
+
+    return task_state
+
+def pause_plan_for_confirmation(task_state, tool_name):
+    step_number = find_plan_step(
+        task_state,
+        tool_name,
+        ["pending"],
+    )
+    if step_number is None:
+        return task_state
+
+    try:
+        return update_step_status(
+            task_state,
+            step_number,
+            "waiting_confirmation",
+        )
+    except Exception:
+        logger.exception("Could not pause plan step.")
+        return task_state
+
 # 5. Backend Tool Execution
 # ==========================================
 
@@ -185,10 +366,10 @@ def execute_plan_tool(
         raise ValueError("Customer identity is required.")
 
     if tool_name == "none":
-        return {
+        return normalize_tool_result({
             "success": True,
             "message": "No backend tool required."
-        }
+        })
 
     if tool_name not in READ_ONLY_TOOLS | ACTION_TOOLS:
         raise ValueError("Unsupported tool in execution plan.")
@@ -208,33 +389,33 @@ def execute_plan_tool(
     )
 
     if tool_name == "get_order_status":
-        return get_order_status(
+        return normalize_tool_result(get_order_status(
             order_id=order_id,
             customer_unique_id=customer_unique_id
-        )
+        ))
 
     if tool_name == "get_customer_orders":
-        return get_customer_orders(
+        return normalize_tool_result(get_customer_orders(
             customer_unique_id=customer_unique_id
-        )
+        ))
 
     if tool_name == "get_order_tracking":
-        return get_order_tracking(
+        return normalize_tool_result(get_order_tracking(
             order_id=order_id,
             customer_unique_id=customer_unique_id
-        )
+        ))
 
     if tool_name == "request_order_cancellation":
-        return request_order_cancellation(
+        return normalize_tool_result(request_order_cancellation(
             order_id=order_id,
             customer_unique_id=customer_unique_id
-        )
+        ))
 
     if tool_name == "request_refund":
-        return request_refund(
+        return normalize_tool_result(request_refund(
             order_id=order_id,
             customer_unique_id=customer_unique_id
-        )
+        ))
 
     raise ValueError("Tool execution failed.")
 
@@ -292,57 +473,29 @@ def execute_execution_plan(
                 )
                 break
 
-        # ----------------------------------
-        # Start Step
-        # ----------------------------------
-
-        updated_state = update_step_status(
-            updated_state,
-            step_number,
-            "running"
-        )
-
-        # ----------------------------------
-        # Execute Tool
-        # ----------------------------------
-
         try:
             result = execute_plan_tool(
                 tool_name=tool_name,
                 customer_unique_id=customer_unique_id,
                 order_id=resolved_order_id,
-                confirmed=confirmed
+                confirmed=confirmed,
+            )
+            updated_state = record_plan_tool_result(
+                updated_state,
+                tool_name,
+                result=result,
             )
 
-            if (
-                isinstance(result, dict)
-                and result.get("success") is False
-            ):
-                updated_state = update_step_status(
-                    updated_state,
-                    step_number,
-                    "failed",
-                    result=result,
-                    error=result.get("message", "Tool execution failed.")
-                )
+            if isinstance(result, dict) and result.get("success") is False:
                 break
 
-            updated_state = update_step_status(
-                updated_state,
-                step_number,
-                "completed",
-                result=result
-            )
-
         except Exception as error:
-            updated_state = update_step_status(
+            updated_state = record_plan_tool_result(
                 updated_state,
-                step_number,
-                "failed",
-                error=str(error)
+                tool_name,
+                error=str(error),
             )
             break
-
     return updated_state
 
 
@@ -411,6 +564,10 @@ def get_task_summary(task_state):
         "pending_steps": sum(
             1 for step in steps
             if step["status"] == "pending"
+        ),
+        "skipped_steps": sum(
+            1 for step in steps
+            if step["status"] == "skipped"
         ),
         "failed_steps": sum(
             1 for step in steps

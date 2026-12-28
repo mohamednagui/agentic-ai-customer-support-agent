@@ -2,14 +2,20 @@
 import re
 import streamlit as st
 
-from main import process_customer_message
+from main import (
+    CONVERSATION_CONTEXT_MAX_MESSAGES,
+    is_valid_order_id,
+    process_customer_message,
+)
 from auth_service import register_user, login_user
+from execution_service import is_valid_execution_state
 
 from memory_service import (
-    initialize_memory_database,
+    ensure_memory_database_initialized,
     load_conversation_state,
     save_conversation_state,
     save_chat_message,
+    save_assistant_message_and_state,
     load_chat_history,
     create_chat_conversation,
     list_chat_conversations,
@@ -27,7 +33,7 @@ st.set_page_config(
     layout="centered"
 )
 
-initialize_memory_database()
+ensure_memory_database_initialized()
 
 st.title("🤖 AI Customer Support")
 st.caption("Your intelligent customer support assistant")
@@ -48,6 +54,59 @@ def initialize_customer_memory():
         "available_order_ids": [],
         "execution_state": None
     }
+
+
+def normalize_customer_memory(memory):
+    defaults = initialize_customer_memory()
+    if not isinstance(memory, dict):
+        return defaults
+
+    normalized = dict(defaults)
+    orders = memory.get("orders", [])
+    if isinstance(orders, list):
+        normalized["orders"] = [
+            order_id for order_id in orders
+            if is_valid_order_id(order_id)
+        ]
+
+    current_order_id = memory.get("current_order_id")
+    if is_valid_order_id(current_order_id):
+        normalized["current_order_id"] = current_order_id
+
+    allowed_intents = {
+        "complaint",
+        "order_status",
+        "refund",
+        "cancellation",
+        "other",
+    }
+    current_intent = memory.get("current_intent")
+    if isinstance(current_intent, str) and current_intent in allowed_intents:
+        normalized["current_intent"] = current_intent
+
+    missing_information = memory.get("missing_information", [])
+    if isinstance(missing_information, list):
+        normalized["missing_information"] = [
+            item for item in missing_information
+            if isinstance(item, str)
+        ]
+
+    awaiting_order_id = memory.get("awaiting_order_id")
+    if isinstance(awaiting_order_id, bool):
+        normalized["awaiting_order_id"] = awaiting_order_id
+
+    available_order_ids = memory.get("available_order_ids", [])
+    if isinstance(available_order_ids, list):
+        normalized["available_order_ids"] = [
+            order_id for order_id in available_order_ids
+            if is_valid_order_id(order_id)
+        ]
+
+    execution_state = memory.get("execution_state")
+    if execution_state is None or is_valid_execution_state(execution_state):
+        normalized["execution_state"] = execution_state
+
+    return normalized
 
 
 # ==========================================
@@ -134,10 +193,7 @@ def open_chat(conversation_id):
         initialize_customer_memory()
     )
 
-    if not isinstance(memory, dict):
-        memory = initialize_customer_memory()
-
-    memory.setdefault("execution_state", None)
+    memory = normalize_customer_memory(memory)
 
     st.session_state.current_conversation_id = conversation_id
     st.session_state.messages = messages
@@ -164,10 +220,6 @@ def restore_customer_session(user):
     refresh_conversation_list()
 
 
-def persist_customer_state():
-    save_current_conversation_state()
-
-
 def persist_message(message):
     if st.session_state.auth_user is None:
         return
@@ -184,6 +236,25 @@ def persist_message(message):
         conversation_id=conversation_id
     )
 
+    refresh_conversation_list()
+
+
+def persist_agent_response(message):
+    if st.session_state.auth_user is None:
+        return
+
+    customer_id = st.session_state.auth_user["customer_unique_id"]
+    conversation_id = st.session_state.current_conversation_id
+    if conversation_id is None:
+        return
+
+    save_assistant_message_and_state(
+        customer_id,
+        conversation_id,
+        message,
+        st.session_state.customer_memory,
+        st.session_state.pending_action,
+    )
     refresh_conversation_list()
 
 
@@ -211,13 +282,31 @@ def apply_memory_updates(memory_updates):
 
 def process_agent_message(message, customer_id):
     memory = st.session_state.customer_memory
+    conversation_id = st.session_state.current_conversation_id
+    conversation_history = []
+
+    if conversation_id is not None:
+        conversation_history = load_chat_history(
+            customer_id,
+            limit=CONVERSATION_CONTEXT_MAX_MESSAGES + 1,
+            conversation_id=conversation_id,
+        )
+
+        # The current customer turn has already been persisted by the UI and
+        # is passed separately (or embedded in the pending-order prompt).
+        if (
+            conversation_history
+            and conversation_history[-1].get("role") == "user"
+        ):
+            conversation_history = conversation_history[:-1]
 
     result = process_customer_message(
         customer_message=message,
         customer_unique_id=customer_id,
         pending_action=st.session_state.pending_action,
         customer_memory=memory,
-        execution_state=memory.get("execution_state")
+        execution_state=memory.get("execution_state"),
+        conversation_history=conversation_history,
     )
 
     if "execution_state" in result:
@@ -535,7 +624,7 @@ else:
                 }
 
                 st.session_state.messages.append(assistant_message)
-                persist_message(assistant_message)
+                persist_agent_response(assistant_message)
 
             else:
 
@@ -558,7 +647,7 @@ Do not retrieve all customer orders.
                         try:
                             result = process_agent_message(
                                 agent_message,
-                                customer_id
+                                customer_id,
                             )
 
                             final_response = result["final_response"]
@@ -609,7 +698,7 @@ Do not retrieve all customer orders.
                             display_message_details(assistant_message)
 
                             st.session_state.messages.append(assistant_message)
-                            persist_message(assistant_message)
+                            persist_agent_response(assistant_message)
 
                         except Exception as error:
                             error_message = f"Something went wrong: {error}"
@@ -621,9 +710,7 @@ Do not retrieve all customer orders.
                             }
 
                             st.session_state.messages.append(assistant_message)
-                            persist_message(assistant_message)
-
-                persist_customer_state()
+                            persist_agent_response(assistant_message)
 
         # ==========================================
         # 12. Normal Customer Message
@@ -646,7 +733,7 @@ Do not retrieve all customer orders.
                     try:
                         result = process_agent_message(
                             customer_message,
-                            customer_id
+                            customer_id,
                         )
 
                         final_response = result["final_response"]
@@ -678,20 +765,24 @@ Do not retrieve all customer orders.
                             )
 
                         # ----------------------------------
-                        # Multiple Orders
-                        # ----------------------------------
+                        tool_data = (
+                            tool_result.get("data")
+                            if isinstance(tool_result, dict)
+                            and tool_result.get("success")
+                            else tool_result
+                        )
 
                         multiple_orders = (
                             classification is not None
                             and classification["category"] == "order_status"
-                            and isinstance(tool_result, list)
-                            and len(tool_result) > 1
+                            and isinstance(tool_data, list)
+                            and len(tool_data) > 1
                         )
 
                         if multiple_orders:
                             available_order_ids = [
                                 order["order_id"]
-                                for order in tool_result
+                                for order in tool_data
                                 if isinstance(order, dict)
                                 and order.get("order_id")
                             ]
@@ -720,10 +811,10 @@ Do not retrieve all customer orders.
                                 memory["available_order_ids"] = []
 
                                 if (
-                                    isinstance(tool_result, list)
-                                    and len(tool_result) == 1
+                                    isinstance(tool_data, list)
+                                    and len(tool_data) == 1
                                 ):
-                                    selected_order_id = tool_result[0]["order_id"]
+                                    selected_order_id = tool_data[0]["order_id"]
                                     memory["orders"] = [selected_order_id]
                                     memory["current_order_id"] = selected_order_id
 
@@ -744,7 +835,7 @@ Do not retrieve all customer orders.
                         display_message_details(assistant_message)
 
                         st.session_state.messages.append(assistant_message)
-                        persist_message(assistant_message)
+                        persist_agent_response(assistant_message)
 
                     except Exception as error:
                         error_message = f"Something went wrong: {error}"
@@ -756,9 +847,8 @@ Do not retrieve all customer orders.
                         }
 
                         st.session_state.messages.append(assistant_message)
-                        persist_message(assistant_message)
+                        persist_agent_response(assistant_message)
 
-            persist_customer_state()
 
     # ==========================================
     # 13. Customer Memory

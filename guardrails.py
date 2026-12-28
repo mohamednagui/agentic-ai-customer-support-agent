@@ -114,7 +114,7 @@ def validate_agent_decision(message, classification, decision):
         decision.confirmation_required = False
         decision.required_information = []
 
-        if is_tracking_request(message):
+        if order_id and is_tracking_request(message):
 
             decision.tool_name = "get_order_tracking"
 
